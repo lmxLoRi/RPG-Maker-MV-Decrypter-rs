@@ -7,12 +7,13 @@ use std::time::Duration;
 use clap::{ArgAction, Parser};
 use indicatif::{ProgressBar, ProgressStyle};
 use rpg_maker_mv_decrypter_rs::batch::{KeySource, decrypt_to_zip_with_progress};
+use rpg_maker_mv_decrypter_rs::project::convert_to_project_zip_with_progress;
 use rpg_maker_mv_decrypter_rs::{Decrypter, key_hex_from_encrypted_png};
 
 #[derive(Debug, Parser)]
 #[command(
     version,
-    about = "Decrypt RPG Maker MV/MZ resource files",
+    about = "Decrypt RPG Maker MV/MZ resources and rebuild editable projects",
     disable_version_flag = true
 )]
 struct Cli {
@@ -23,6 +24,10 @@ struct Cli {
     /// Encryption key override (otherwise detected from PNG or data/System.json)
     #[arg(short, long, value_name = "HEX")]
     key: Option<String>,
+
+    /// Rebuild an editable RPG Maker project from a directory or APK
+    #[arg(short, long)]
+    project: bool,
 
     /// Encrypted resource file, project directory, or APK
     input: PathBuf,
@@ -43,6 +48,69 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
+    if cli.project {
+        let output = match cli.output {
+            Some(output) => output,
+            None => default_project_output_path(&cli.input)?,
+        };
+        eprintln!(
+            "Note: project mode detects the engine from Utils.RPGMAKER_NAME and Utils.RPGMAKER_VERSION."
+        );
+
+        let progress = ProgressBar::new_spinner();
+        progress.enable_steady_tick(Duration::from_millis(100));
+        progress.set_message("Inspecting project...");
+        let bar_style = byte_progress_style()?;
+        let result = convert_to_project_zip_with_progress(
+            &cli.input,
+            &output,
+            cli.key.as_deref(),
+            |state| {
+                if state.processed == 0 {
+                    progress.set_style(bar_style.clone());
+                    progress.set_length(state.total_bytes);
+                }
+                progress.set_message(format!(
+                    "Building editable project ({}/{})",
+                    state.processed, state.total
+                ));
+                progress.set_position(state.processed_bytes);
+            },
+        );
+        let summary = match result {
+            Ok(summary) => {
+                progress.finish_with_message("Project conversion complete");
+                summary
+            }
+            Err(error) => {
+                progress.abandon_with_message("Project conversion failed");
+                return Err(error.into());
+            }
+        };
+
+        println!(
+            "detected engine: RPG Maker {} {}",
+            summary.engine.kind.name(),
+            summary.engine.version
+        );
+        println!("copied project files: {}", summary.copied);
+        println!("decrypted resources: {}", summary.decrypted);
+        if let Some(source) = summary.key_source {
+            println!("project key source: {}", key_source_name(source));
+        }
+        if summary.failed > 0 {
+            println!("resources that could not be decrypted: {}", summary.failed);
+        }
+        if summary.duplicates_skipped > 0 {
+            println!(
+                "duplicate project paths skipped: {}",
+                summary.duplicates_skipped
+            );
+        }
+        println!("editable project archive: {}", output.display());
+        return Ok(());
+    }
+
     if cli.input.is_dir() || has_extension(&cli.input, "apk") {
         let output = match cli.output {
             Some(output) => output,
@@ -57,10 +125,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         let progress = ProgressBar::new_spinner();
         progress.enable_steady_tick(Duration::from_millis(100));
         progress.set_message("Inspecting input...");
-        let bar_style = ProgressStyle::with_template(
-            "{spinner:.cyan} [{bar:36.cyan/blue}] {bytes}/{total_bytes} {percent}% {bytes_per_sec} {msg}",
-        )?
-        .progress_chars("=> ");
+        let bar_style = byte_progress_style()?;
         let result =
             decrypt_to_zip_with_progress(&cli.input, &output, cli.key.as_deref(), |state| {
                 if state.processed == 0 {
@@ -88,12 +153,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         println!("matched encrypted resources: {}", summary.matched);
         println!("decrypted resources: {}", summary.decrypted);
         if let Some(source) = summary.key_source {
-            let source = match source {
-                KeySource::Provided => "command line",
-                KeySource::EncryptedPng => "encrypted PNG",
-                KeySource::SystemJson => "data/System.json",
-            };
-            println!("project key source: {source}");
+            println!("project key source: {}", key_source_name(source));
         }
         if summary.skipped > 0 {
             println!(
@@ -148,6 +208,14 @@ fn default_output_path(input: &Path) -> Result<PathBuf, Box<dyn Error>> {
 }
 
 fn default_batch_output_path(input: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    default_named_archive_path(input, "decrypted")
+}
+
+fn default_project_output_path(input: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    default_named_archive_path(input, "project")
+}
+
+fn default_named_archive_path(input: &Path, suffix: &str) -> Result<PathBuf, Box<dyn Error>> {
     let name = if input.is_dir() {
         input.file_name()
     } else {
@@ -156,11 +224,25 @@ fn default_batch_output_path(input: &Path) -> Result<PathBuf, Box<dyn Error>> {
     .and_then(|name| name.to_str())
     .ok_or_else(|| format!("cannot determine an output name for {}", input.display()))?;
 
-    let file_name = format!("{name}-decrypted.zip");
     Ok(input
         .parent()
         .unwrap_or_else(|| Path::new(""))
-        .join(file_name))
+        .join(format!("{name}-{suffix}.zip")))
+}
+
+fn byte_progress_style() -> Result<ProgressStyle, Box<dyn Error>> {
+    Ok(ProgressStyle::with_template(
+        "{spinner:.cyan} [{bar:36.cyan/blue}] {bytes}/{total_bytes} {percent}% {bytes_per_sec} {msg}",
+    )?
+    .progress_chars("=> "))
+}
+
+fn key_source_name(source: KeySource) -> &'static str {
+    match source {
+        KeySource::Provided => "command line",
+        KeySource::EncryptedPng => "encrypted PNG",
+        KeySource::SystemJson => "data/System.json",
+    }
 }
 
 fn decrypted_extension(extension: &str) -> Option<&'static str> {
@@ -193,7 +275,10 @@ mod tests {
 
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, default_batch_output_path, default_output_path, is_encrypted_png};
+    use super::{
+        Cli, default_batch_output_path, default_output_path, default_project_output_path,
+        is_encrypted_png,
+    };
 
     #[test]
     fn cli_definition_is_valid() {
@@ -207,6 +292,7 @@ mod tests {
         assert_eq!(cli.input, PathBuf::from("image.rpgmvp"));
         assert_eq!(cli.output, None);
         assert_eq!(cli.key, None);
+        assert!(!cli.project);
     }
 
     #[test]
@@ -237,6 +323,17 @@ mod tests {
         assert_eq!(
             default_batch_output_path(Path::new("games/example.apk")).unwrap(),
             PathBuf::from("games/example-decrypted.zip")
+        );
+    }
+
+    #[test]
+    fn project_mode_uses_short_flag_and_project_output_name() {
+        let cli = Cli::try_parse_from(["decrypter", "-p", "games/example.apk"]).unwrap();
+
+        assert!(cli.project);
+        assert_eq!(
+            default_project_output_path(&cli.input).unwrap(),
+            PathBuf::from("games/example-project.zip")
         );
     }
 }
